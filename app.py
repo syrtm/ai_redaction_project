@@ -2,7 +2,6 @@ import spacy
 import re
 import logging
 from flask import Flask, request, jsonify
-from flask_caching import Cache
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flasgger import Swagger, swag_from
@@ -91,28 +90,12 @@ def mask_sensitive_info(text, mode="partial", return_details=False):
 # Create Flask app
 app = Flask(__name__)
 
-# Configure caching
-cache_config = {
-    "CACHE_TYPE": "SimpleCache",
-    "CACHE_DEFAULT_TIMEOUT": 300
-}
-app.config.from_mapping(cache_config)
-cache = Cache(app)
-
 # Setup rate limiting
 limiter = Limiter(
     key_func=get_remote_address,
     default_limits=["5 per minute"]
 )
 limiter.init_app(app)
-
-# Conditional decorator: disable caching & rate limiting in testing mode.
-def conditional_decorator(func):
-    if app.config.get("TESTING"):
-        return func
-    else:
-        # Apply caching and rate limiting if not testing
-        return cache.cached(timeout=60, query_string=True)(limiter.limit("5 per minute")(func))
 
 # Setup Swagger for interactive API documentation
 swagger_config = {
@@ -190,7 +173,7 @@ def health():
         }
     }
 })
-@conditional_decorator
+@limiter.limit("5 per minute")
 def mask_text():
     try:
         data = request.get_json()
@@ -202,8 +185,8 @@ def mask_text():
         return_details = data.get("return_details", False)
         result = mask_sensitive_info(text, mode=mode, return_details=return_details)
 
-        app.logger.info("Original: %s", text)
-        app.logger.info("Result: %s", result)
+        # Log only the size: the text itself may contain personal data.
+        app.logger.info("Masked a text of %d characters", len(text))
 
         if return_details:
             return jsonify(result)
@@ -213,14 +196,7 @@ def mask_text():
         app.logger.error("Error processing /mask: %s", e)
         return jsonify({"error": str(e)}), 500
 
-if __name__ == "__main__":
-    from config import DEBUG, HOST, PORT
-    app.run(debug=DEBUG, host=HOST, port=PORT)
-
-# --- quick /redact endpoint (minimal) ---
-import re
-from flask import request, jsonify
-
+# Quick endpoint: e-mail and phone only, no language model
 EMAIL_RE = re.compile(r'\b[\w\.-]+@[\w\.-]+\.\w+\b')
 PHONE_RE = re.compile(r'(\+?\d[\d\-\(\)\s]{7,}\d)')
 
@@ -240,4 +216,8 @@ def redact():
     red = EMAIL_RE.sub(mask_email, text)
     red = PHONE_RE.sub(mask_phone, red)
     return jsonify({"text": red, "mode": mode})
-# --- end patch ---
+
+
+if __name__ == "__main__":
+    from config import DEBUG, HOST, PORT
+    app.run(debug=DEBUG, host=HOST, port=PORT)
